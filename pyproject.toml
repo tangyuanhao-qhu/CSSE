@@ -4,9 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csse-segmentation"
-version = "0.1.0"
-description = "Class-Selective Structural Reasoning for remote-sensing segmentation"
+version = "0.2.0"
+description = "Class-Conditioned Feature Refinement for Remote Sensing Segmentation"
+readme = "README.md"
+license = {file = "LICENSE"}
 requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24,<2",
+    "Pillow>=10",
+    "torch>=2.6",
+    "torchvision>=0.21",
+    "timm==1.0.26",
+]
+
+[project.optional-dependencies]
+analysis = ["matplotlib>=3.7"]
+
+[project.scripts]
+csse = "csse.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
+include = ["csse*"]

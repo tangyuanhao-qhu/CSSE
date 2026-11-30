@@ -1,0 +1,6 @@
+class,ordinary_shared_iou_pct,ordinary_class_iou_pct,responses_shared_iou_pct,csse_iou_pct
+Impervious surface,94.177963,94.624598,94.754111,94.872311
+Building,92.897156,93.552969,93.372212,93.341028
+Low vegetation,74.069538,75.331091,75.171711,76.651492
+Tree,82.620957,83.134023,83.095080,83.394338
+Car,81.035808,82.817328,82.495463,82.640230

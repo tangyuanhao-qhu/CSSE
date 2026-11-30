@@ -1,0 +1,19 @@
+{
+  "dataset": "cloud",
+  "seed": 42,
+  "backbone": "sam_h",
+  "lora_rank": 32,
+  "lora_alpha": 64,
+  "lora_dropout": 0.05,
+  "batch_size": 2,
+  "classes": [
+    "Clear",
+    "Cloud Shadow",
+    "Thin Cloud",
+    "Cloud"
+  ],
+  "ignore_index": 255,
+  "crop_size": 512,
+  "epochs": 60,
+  "learning_rate": 0.0001
+}

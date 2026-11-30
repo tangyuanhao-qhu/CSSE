@@ -1,0 +1,6 @@
+dataset,backbone,split,miou_pct,mf1_pct,oa_pct
+LoveDA,SAM-H,official-hidden-test,56.322747,,
+Potsdam,SAM-H,local-test,88.169408,93.596611,92.523435
+Vaihingen,SAM-H,local-test,86.614806,92.682078,94.304893
+Grass,SAM-H,monitored-validation,53.397964,67.828321,73.604362
+Cloud,ConvNeXt-B,local-test,82.968649,90.217236,95.047544

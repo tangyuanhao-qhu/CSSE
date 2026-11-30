@@ -1,170 +1,87 @@
-# CSSE: Class-Selective Structural Reasoning
+# CSSE
 
-Official-style release layout for the CSSE remote-sensing segmentation model.
-The repository organization follows the practical conventions used by the
-public D2LS implementation, while the model and experiments here are CSSE
-code.
+Class-Conditioned Feature Refinement for Remote Sensing Segmentation
 
-## Supported datasets
+CSSE starts with a fused encoder feature map and constructs three shared spatial responses. A class-specific channel gate controls the contribution of those responses to each class feature. The segmentation head compares each refined feature with its image-adaptive class prototype.
 
-| Dataset | Classes | Input crop | Main metric | Config |
-|---|---:|---:|---|---|
-| LoveDA | 7 | 512 | mIoU | `configs/loveda.json` |
-| Potsdam | 6 | 768 | mF1 over first 5 classes | `configs/potsdam.json` |
-| Vaihingen | 6 | 768 | mF1 over first 5 classes | `configs/vaihingen.json` |
-| Grass | 5 | 256 | mF1 | `configs/grass.json` |
-| Cloud | 4 | 512 | mF1 | `configs/cloud.json` |
+- `Rw` computes a wide-field residual.
+- `Rc` computes a difference across scales.
+- `Rm` combines two differences between adjacent scales.
 
-The dataset directory contracts and label definitions are documented in
-[`docs/DATASETS.md`](docs/DATASETS.md). The five dataset configs are separate
-on purpose: LoveDA has seven labels, ISPRS has six labels with `Clutter`
-excluded from the headline mF1, and Grass uses `top_k=4` while the other four
-CSSE settings use `top_k=3`.
+The fixed mixture uses near-uniform weights. The SAM-H configuration uses LoRA rank 32 and alpha 64 by default. The Cloud main result uses ConvNeXt-B, and the Cloud response-subset run uses SAM-H.
 
-This directory is the minimal release of the current CSSE main model. It keeps
-the actual inference path used by the main SAM-H checkpoint and removes the
-legacy routing, prior, DINO, Qwen, and experiment-grid branches.
+## Install
 
-## Model path
-
-1. A frozen SAM ViT-H image encoder with attention LoRA produces four projected
-   intermediate features.
-2. Their fused feature is processed by six shared responses: Boundary,
-   Directional, Regional, Texture, Small, and Gradient.
-3. A learnable class-slot matrix selects `top_k=3` operators for every class.
-4. One shared refinement and a class gate form a residual class feature. The
-   context basis is always added and is not part of the Top-k competition.
-5. The deepest projected feature conditions a dynamic class dictionary.
-6. Two PixelShuffle-2 stages produce pixel embeddings, which are matched to
-   the diagonal class prototypes.
-
-The model returns logits with shape `[batch, num_classes, height, width]`.
-
-## Installation
+Use Python 3.9 or newer and select the [PyTorch build](https://pytorch.org/get-started/locally/) for your accelerator. Then install from the repository root.
 
 ```bash
-cd csse_release
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -e .
 ```
 
-The repository can be installed in editable mode:
+Install the plotting dependencies with `python -m pip install -e ".[analysis]"`.
 
-```bash
-pip install -e .
-```
+## Prepare data
 
-The released code does not contain any absolute path from the original
-development machine. For training from the official SAM initialization, pass
-the SAM checkpoint explicitly. For inference from a complete CSSE checkpoint,
-the checkpoint already contains the SAM encoder weights and `--sam-checkpoint`
-is unnecessary.
-
-## Inference
-
-```bash
-python tools/infer_image.py \
-  --image /path/to/image.png \
-  --checkpoint /path/to/best.pth \
-  --config configs/csse_sam_h_vaihingen.json \
-  --output prediction.png \
-  --device cuda
-```
-
-The example configuration matches the current main ISPRS model:
-SAM-H, LoRA rank 8, LoRA alpha 16, Top-3 class-selective operators, dynamic
-prototypes, and an always-on context basis.
-
-## Dataset evaluation
-
-The same entry point evaluates all five configured datasets:
-
-```bash
-python test.py --dataset potsdam \
-  --root /path/to/potsdam \
-  --checkpoint /path/to/best.pth \
-  --tta d4 \
-  --output-json results/potsdam.json
-```
-
-Use `--dataset loveda --domain Urban` or `--domain Rural` for a single LoveDA
-domain. The public configs define the class order, ignore label, crop size and
-expected directory layout. Run `python tools/check_dataset.py --help` before
-training to catch path or split mistakes.
-
-## Repository layout
+Supply prepared 8-bit, three-channel imagery and spatially aligned masks. The CLI pairs files by stem, such as `tile_01.tif` and `tile_01.png`. Masks store zero-based integer IDs in a single channel or indexed PNG. Color-rendered masks require conversion to IDs before evaluation.
 
 ```text
-csse_release/
-  csse/                 # SAM-H adapter, structural bank, CSSE forward path
-  configs/              # five dataset configs and cross-domain tasks
-  docs/                 # data preparation and label conventions
-  tools/                # dataset checker and single-image inference
-  train.py              # generic reference trainer
-  test.py               # unified five-dataset evaluator
+data/
+  train/images/
+  train/masks/
+  val/images/
+  val/masks/
 ```
 
-## Loading the model from Python
+[Dataset configurations](configs/) define the class order, ignore ID, crop size, and training settings. The archived Vaihingen runs use native IR–R–G patches in that channel order. Potsdam and Vaihingen report means over the first five classes, excluding Clutter. For raw LoveDA labels, map IDs 1–7 to 0–6 and map ID 0 (unlabeled) to 7. LoveDA's hidden test score comes from the [official benchmark](https://github.com/Junjue-Wang/LoveDA).
 
-```python
-from csse import build_csse, load_checkpoint
-
-model = build_csse(
-    num_classes=6,
-    embedding_dim=256,
-    proto_dim=128,
-    top_k=3,
-    lora_rank=8,
-    lora_alpha=16,
-    lora_dropout=0.05,
-    pretrained=False,
-)
-cfg = load_checkpoint(model, "best.pth")
-```
-
-## Minimal training
-
-For a quick independent smoke run, arrange data as `images/` and `masks/`
-under one directory and run:
+## Train and evaluate
 
 ```bash
-python train.py \
-  --data-root /path/to/dataset \
-  --config configs/csse_sam_h_vaihingen.json \
-  --sam-checkpoint /path/to/sam_vit_h_4b8939.pth \
-  --output checkpoints/csse.pth
+python -m csse.cli train --config configs/vaihingen.json \
+  --train-images data/train/images --train-masks data/train/masks \
+  --val-images data/val/images --val-masks data/val/masks \
+  --output outputs/vaihingen_csse.pth
+
+python -m csse.cli eval --checkpoint outputs/vaihingen_csse.pth \
+  --images data/val/images --masks data/val/masks \
+  --output-json outputs/vaihingen_metrics.json
+
+python -m csse.cli predict --checkpoint outputs/vaihingen_csse.pth \
+  --image data/val/images/tile_01.tif --output outputs/tile_01.png
 ```
 
-The generic trainer uses cross-entropy and simple flips/crops. It is provided
-as a clean reference entry point; the original benchmark-specific loaders and
-metrics are intentionally kept outside this release directory.
+Training downloads encoder initialization through timm or TorchVision. For SAM-H, you can supply the official [SAM ViT-H weights](https://github.com/facebookresearch/segment-anything#model-checkpoints) with `--sam-checkpoint`. Evaluation and prediction use the trained checkpoint without downloading an encoder. Use `--device cpu` or `--device cuda` to choose a device and `--amp` for CUDA mixed-precision training.
 
-## Publish to GitHub
+The portable trainer uses paired folders, random crops and flips, label-smoothed cross-entropy plus soft Dice, and AdamW with a cosine schedule. Evaluation uses single-scale tiles. The archived benchmark runs use dataset-specific preparation, augmentation, split and evaluation settings. The scores below refer to those archived runs.
 
-This directory is already initialized as a local Git repository on branch
-`main`, with release files staged and dataset/weight artifacts excluded. After
-creating an empty GitHub repository, set your author identity and push it with:
+To retain a subset at inference, pass the response names, for example `--responses Rw Rc`. The mixture weights are renormalized over the retained responses. To convert a local matching checkpoint from the original fixed-three experiments, run
 
 ```bash
-git config user.name "Your Name"
-git config user.email "you@example.com"
-git commit -m "Initial CSSE release"
-git remote add origin https://github.com/<account>/<repository>.git
-git push -u origin main
+python tools/convert_checkpoint.py checkpoints/original_best.pth outputs/csse.pth
 ```
 
-## Checkpoint note
+The converter validates the decoder settings and exports the active model tensors and public configuration fields. Use it with trusted local experiment files. The prediction command writes a PNG containing raw category IDs.
 
-The release loader accepts the original training checkpoint format with a
-`model` state-dict entry. It uses non-strict loading because the development
-checkpoint contains a few ablation-only buffers that are intentionally absent
-from this minimal package. Missing or unexpected keys are printed so that a
-release checkpoint can be audited instead of silently accepted.
+## Results and visualization
 
-## Reproducibility
+| Dataset | Encoder | mIoU (%) | mF1 (%) |
+| --- | --- | ---: | ---: |
+| LoveDA | SAM-H | 56.32 | — |
+| Potsdam | SAM-H | 88.17 | 93.60 |
+| Vaihingen | SAM-H | 86.61 | 92.68 |
+| Grass | SAM-H | 53.40 | 67.83 |
+| Cloud | ConvNeXt-B | 82.97 | 90.22 |
 
-The original dataset loaders and evaluation scripts remain in the parent
-repository because their licensing and dataset-layout assumptions differ. This
-directory is the clean model core and inference entry point; dataset adapters
-can be added separately without changing the model.
+LoveDA reports the official hidden-test mIoU. The historical Potsdam, Vaihingen, and Cloud runs selected checkpoints on their local test splits. Grass reports the monitored validation split.
+
+The analysis includes cross-domain results for Potsdam→Vaihingen, Vaihingen→Potsdam, and LoveDA Urban→Rural. It also includes scripts for plotting the response-subset, LoRA-rank, and Vaihingen controls, and for comparing segmentation masks from local images. [Analysis guide](analysis/README.md)
+
+![Per-class IoU differences between CSSE and the ordinary filtering and shared calibration controls on Vaihingen.](analysis/figures/calibration_controls.png)
+
+```bash
+python analysis/plot_results.py --output-dir outputs/analysis
+```
+
+## License
+
+The CSSE source code is released under the MIT License. [License](LICENSE)

@@ -1,5 +1,5 @@
-"""Minimal, reproducible CSSE model package."""
+"""Class-Conditioned Feature Refinement for Remote Sensing Segmentation."""
 
-from .model import CSSEModel, build_csse, load_checkpoint
+from .model import CSSE, RESPONSE_NAMES
 
-__all__ = ["CSSEModel", "build_csse", "load_checkpoint"]
+__all__ = ["CSSE", "RESPONSE_NAMES"]

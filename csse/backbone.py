@@ -1,139 +1,125 @@
-"""SAM ViT-H feature adapter used by the released CSSE model.
+"""Image encoders and feature projections used by fixed-three CSSE."""
 
-The image encoder is created through timm and exposes four intermediate stages.
-Each stage is projected to a common width and fused at stride four. The deepest
-projected stage is returned separately for dynamic prototype modulation.
-"""
-
-import os
-import warnings
+from contextlib import nullcontext
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
+from torch.nn import functional as F
 
 
 class FeatureMLP(nn.Module):
+    """Pointwise projection from an encoder map to CSSE feature channels."""
+
     def __init__(self, input_dim, output_dim):
         super().__init__()
-        self.proj = nn.Linear(int(input_dim), int(output_dim))
+        self.proj = nn.Linear(input_dim, output_dim)
 
-    def forward(self, x):
-        return self.proj(x.flatten(2).transpose(1, 2))
+    def forward(self, features):
+        return self.proj(features.flatten(2).transpose(1, 2))
+
+
+def _project_stages(features, projections, target_size):
+    states = []
+    for feature, project in zip(features, projections):
+        batch, _, height, width = feature.shape
+        state = project(feature).transpose(1, 2).reshape(batch, -1, height, width)
+        states.append(F.interpolate(
+            state, size=target_size, mode="bilinear", align_corners=False))
+    return states
 
 
 class LoRALinear(nn.Module):
-    """Frozen linear layer plus a low-rank trainable residual."""
+    """Frozen attention projection with a trainable low-rank residual."""
 
-    def __init__(self, base, rank=8, alpha=16.0, dropout=0.0):
+    def __init__(self, base, rank, alpha, dropout):
         super().__init__()
-        if not isinstance(base, nn.Linear):
-            raise TypeError("LoRALinear expects nn.Linear")
         self.base = base
-        self.rank = int(rank)
-        self.alpha = float(alpha)
-        self.scaling = self.alpha / float(max(1, self.rank))
-        self.dropout = nn.Dropout(float(dropout)) if dropout > 0 else nn.Identity()
-        for p in self.base.parameters():
-            p.requires_grad = False
-        self.lora_A = nn.Parameter(torch.empty(self.rank, base.in_features))
-        self.lora_B = nn.Parameter(torch.zeros(base.out_features, self.rank))
+        self.base.requires_grad_(False)
+        self.scaling = alpha / rank
+        self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
+        self.lora_A = nn.Parameter(torch.empty(rank, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank))
         nn.init.kaiming_uniform_(self.lora_A, a=5 ** 0.5)
 
-    def forward(self, x):
-        delta = F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B)
-        return self.base(x) + self.scaling * delta
+    def forward(self, inputs):
+        base = self.base(inputs)
+        delta = F.linear(F.linear(self.dropout(inputs), self.lora_A), self.lora_B)
+        return base + delta * self.scaling
 
 
-def _replace_module(root, name, module):
-    parent = root
-    parts = name.split(".")
-    for part in parts[:-1]:
-        parent = getattr(parent, part)
-    setattr(parent, parts[-1], module)
-
-
-def apply_vit_lora(model, rank=0, alpha=16.0, dropout=0.0, target="attn"):
-    """Replace selected SAM attention projections with LoRA layers."""
-    rank = int(rank or 0)
-    if rank <= 0:
-        return 0
-    target = str(target or "attn").lower()
-    suffixes = ["attn.qkv", "attn.proj"]
-    if target in ("qkv", "qkv_only"):
-        suffixes = ["attn.qkv"]
-    elif target in ("all", "attn_mlp", "mlp"):
-        suffixes = ["attn.qkv", "attn.proj", "mlp.fc1", "mlp.fc2"]
-    candidates = [
-        (name, module) for name, module in list(model.named_modules())
-        if isinstance(module, nn.Linear)
-        and any(name.endswith(suffix) for suffix in suffixes)
+def _apply_attention_lora(encoder, rank, alpha, dropout):
+    if rank == 0:
+        return
+    projections = [
+        (name, module)
+        for name, module in encoder.named_modules()
+        if isinstance(module, nn.Linear) and name.endswith(("attn.qkv", "attn.proj"))
     ]
-    for name, module in candidates:
-        _replace_module(model, name, LoRALinear(module, rank, alpha, dropout))
-    return len(candidates)
+    if len(projections) != 64:
+        raise RuntimeError(
+            f"Expected 64 SAM ViT-H attention projections, found {len(projections)}"
+        )
+    for name, projection in projections:
+        parent, _, layer = name.rpartition(".")
+        setattr(encoder.get_submodule(parent), layer,
+                LoRALinear(projection, rank, alpha, dropout))
 
 
-def load_sam_checkpoint(path, timm_model):
-    """Load an official SAM checkpoint into a timm SAM image encoder."""
-    if not path:
-        raise ValueError("sam_checkpoint is required when pretrained=True")
-    state = torch.load(path, map_location="cpu")
+def _load_sam_checkpoint(path, encoder):
+    """Convert official SAM image-encoder keys to the timm SAM ViT-H layout."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
     if "state_dict" in state:
         state = state["state_dict"]
-    target = timm_model.state_dict()
+    encoder_state = encoder.state_dict()
     mapped = {}
     for key, value in state.items():
         if not key.startswith("image_encoder."):
             continue
-        name = key[len("image_encoder."):]
+        name = key.removeprefix("image_encoder.")
         if name.startswith("neck."):
             continue
-        name = name.replace("mlp.lin1.", "mlp.fc1.")
-        name = name.replace("mlp.lin2.", "mlp.fc2.")
-        if name in target and tuple(target[name].shape) == tuple(value.shape):
+        name = name.replace("mlp.lin1.", "mlp.fc1.").replace("mlp.lin2.", "mlp.fc2.")
+        if name in encoder_state and value.shape == encoder_state[name].shape:
             mapped[name] = value
-    missing, unexpected = timm_model.load_state_dict(mapped, strict=False)
-    if len(mapped) == 0:
-        raise RuntimeError("No compatible tensors found in SAM checkpoint: {}".format(path))
-    print("[CSSE] loaded SAM tensors={} missing={} unexpected={}".format(
-        len(mapped), len(missing), len(unexpected)))
+    if len(mapped) != len(encoder_state):
+        raise ValueError(
+            f"SAM checkpoint covers {len(mapped)} of {len(encoder_state)} "
+            "encoder tensors. Supply the official SAM ViT-H checkpoint "
+            "or use the timm pretrained encoder."
+        )
+    encoder.load_state_dict(mapped, strict=True)
 
 
 class SAMViTHBackbone(nn.Module):
-    """Frozen SAM ViT-H with attention LoRA and a four-stage feature adapter."""
+    """SAM ViT-H encoder with LoRA in qkv and output projections."""
 
-    def __init__(self, embedding_dim=256, pretrained=False,
-                 sam_checkpoint=None, lora_rank=8, lora_alpha=16.0,
-                 lora_dropout=0.05, lora_target="attn"):
+    def __init__(self, pretrained=False, sam_checkpoint=None, lora_rank=32,
+                 lora_alpha=None, lora_dropout=0.05, *, embedding_dim=256):
         super().__init__()
-        try:
-            import timm
-        except ImportError as exc:
-            raise ImportError("CSSE requires timm; install requirements.txt") from exc
+        import timm
 
-        self.embedding_dim = int(embedding_dim)
-        self.deep_channels = self.embedding_dim
-        self.frozen = True
+        if lora_rank < 0:
+            raise ValueError("LoRA rank must be nonnegative")
+        if lora_alpha is None:
+            lora_alpha = 2 * lora_rank
+        self.deep_channels = embedding_dim
+        self.frozen = lora_rank == 0
         self.trunk = timm.create_model(
             "samvit_huge_patch16.sa1b",
-            pretrained=False,
+            pretrained=pretrained and sam_checkpoint is None,
             features_only=True,
             out_indices=(7, 15, 23, 31),
         )
-        inner = self.trunk.model if hasattr(self.trunk, "model") else self.trunk
-        if pretrained:
-            load_sam_checkpoint(sam_checkpoint, inner)
-        for p in self.trunk.parameters():
-            p.requires_grad = False
-        apply_vit_lora(inner, lora_rank, lora_alpha, lora_dropout, lora_target)
-        self.frozen = int(lora_rank or 0) <= 0
+        encoder = getattr(self.trunk, "model", self.trunk)
+        if sam_checkpoint is not None:
+            _load_sam_checkpoint(sam_checkpoint, encoder)
+        self.trunk.requires_grad_(False)
+        _apply_attention_lora(encoder, lora_rank, lora_alpha, lora_dropout)
 
-        channels = list(self.trunk.feature_info.channels())
-        self.linear_c = nn.ModuleList(
-            [FeatureMLP(c, self.embedding_dim) for c in channels])
+        channels = self.trunk.feature_info.channels()
+        self.linear_c = nn.ModuleList(FeatureMLP(c, embedding_dim) for c in channels)
         self.aggregator = nn.Conv2d(
-            self.embedding_dim * len(channels), self.embedding_dim, 1, bias=False)
+            embedding_dim * len(channels), embedding_dim, 1, bias=False)
         self.last_stage_states = None
 
     def train(self, mode=True):
@@ -142,18 +128,43 @@ class SAMViTHBackbone(nn.Module):
             self.trunk.eval()
         return self
 
-    def forward(self, x):
-        h0, w0 = x.shape[2:]
-        with torch.no_grad() if self.frozen else torch.enable_grad():
-            feats = self.trunk(x)
-        target_size = (max(1, (h0 + 3) // 4), max(1, (w0 + 3) // 4))
-        states = []
-        for feat, proj in zip(feats, self.linear_c):
-            b, _, h, w = feat.shape
-            state = proj(feat).transpose(1, 2).reshape(
-                b, self.embedding_dim, h, w)
-            states.append(F.interpolate(
-                state, size=target_size, mode="bilinear", align_corners=False))
+    def forward(self, images):
+        height, width = images.shape[-2:]
+        target_size = ((height + 3) // 4, (width + 3) // 4)
+        with torch.no_grad() if self.frozen else nullcontext():
+            features = self.trunk(images)
+        states = _project_stages(features, self.linear_c, target_size)
         self.last_stage_states = states
         fused = self.aggregator(torch.cat(states[::-1], dim=1))
         return fused, states[-1]
+
+
+class ConvNeXtBackbone(nn.Module):
+    """Fully fine-tuned ConvNeXt-B used for the main Cloud result."""
+
+    def __init__(self, pretrained=False, *, embedding_dim=256):
+        super().__init__()
+        from torchvision.models import ConvNeXt_Base_Weights, convnext_base
+
+        weights = ConvNeXt_Base_Weights.IMAGENET1K_V1 if pretrained else None
+        model = convnext_base(weights=weights)
+        # Keep the archived checkpoint layout: backbone.0 contains features.
+        self.backbone = nn.Sequential(*list(model.children())[:-1])
+        channels = (128, 256, 512, 1024)
+        self.deep_channels = channels[-1]
+        self.linear_c = nn.ModuleList(FeatureMLP(c, embedding_dim) for c in channels)
+        self.aggregator = nn.Conv2d(
+            embedding_dim * len(channels), embedding_dim, 1, bias=False)
+        self.last_stage_states = None
+
+    def forward(self, images):
+        stages = []
+        features = images
+        for index, layer in enumerate(self.backbone[0]):
+            features = layer(features)
+            if index % 2 == 1:
+                stages.append(features)
+        states = _project_stages(stages, self.linear_c, stages[0].shape[-2:])
+        self.last_stage_states = states
+        fused = self.aggregator(torch.cat(states[::-1], dim=1))
+        return fused, stages[-1]

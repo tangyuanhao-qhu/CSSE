@@ -1,9 +1,0 @@
-{
-  "tasks": [
-    {"source": "potsdam", "target": "vaihingen", "metric": "mF1"},
-    {"source": "vaihingen", "target": "potsdam", "metric": "mF1"},
-    {"source": "loveda", "source_domain": "Urban", "target_domain": "Rural", "metric": "mIoU"}
-  ],
-  "target_labels_used": false,
-  "tta": "none"
-}

@@ -1,0 +1,5 @@
+setting,miou_pct,mf1_pct,oa_pct
+ordinary_shared,84.960284,91.686211,93.627419
+ordinary_class,85.892002,92.245764,94.052670
+responses_shared,85.777715,92.176122,94.046702
+csse,86.179880,92.429548,94.237511

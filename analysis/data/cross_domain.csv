@@ -1,0 +1,6 @@
+method,potsdam_to_vaihingen_mf1_pct,vaihingen_to_potsdam_mf1_pct,loveda_urban_to_rural_miou_pct,loveda_urban_to_rural_mf1_pct
+D2LS,54.31,51.60,45.78,61.01
+D2LS + ChAug,61.67,64.27,45.96,60.16
+SFA-Net,51.71,71.36,39.55,54.31
+SAM-H without CSSE,64.38,75.68,46.94,61.70
+CSSE,75.68,78.25,47.67,62.46
